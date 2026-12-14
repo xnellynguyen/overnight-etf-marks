@@ -1,6 +1,5 @@
 """Can a fresh SPY mark improve a stale VOO or IVV mark? FirstRate minute bars."""
 from argparse import ArgumentParser
-from bisect import bisect_right
 from collections import Counter
 import csv
 from dataclasses import dataclass
@@ -12,6 +11,8 @@ from pathlib import Path
 from statistics import mean, median
 from zipfile import ZipFile
 
+from mark_resolver import MarkResolver, PriceHistory, Source
+
 M = timedelta(minutes=1)
 NIGHTS = [date(2026,12,i) for i in range(6,11)]
 
@@ -20,16 +21,6 @@ NIGHTS = [date(2026,12,i) for i in range(6,11)]
 class Bar:
     opening: float
     close: float
-
-
-@dataclass(frozen=True)
-class Mark:
-    last: datetime
-    decision: datetime
-    carry: float
-    linked: float
-    spy_anchor: datetime
-    spy_now: datetime
 
 
 def bars(path, symbol):
@@ -54,25 +45,12 @@ def bars(path, symbol):
     return data
 
 
-def asof(index, t, max_age):
-    i=bisect_right(index,t)-1
-    return index[i] if i>=0 and t-index[i]<=max_age*M else None
-
-
-def estimate(last, at, held, peer, peer_index, peer_age=1):
-    # Both SPY marks must already exist at their respective times. Anchoring to
-    # holdings' last print avoids accidentally adding price movement twice.
-    ref=asof(peer_index,last,peer_age)
-    new=asof(peer_index,at,peer_age)
-    if ref is None or new is None or new<=ref:
-        return None
-    carry=held[last].close
-    return Mark(last,at,carry,carry*peer[new].close/peer[ref].close,ref,new)
-
-
 def events(held,peer,start,end,age=3,max_follow=10,peer_age=1,benchmark="open"):
     targets=sorted(t for t in held if start<t<=end)
-    ref=sorted(t for t in peer if start<t<=end)
+    resolver=MarkResolver(
+        {"HELD":PriceHistory({t:held[t].close for t in targets}),
+         "SPY":PriceHistory({t:b.close for t,b in peer.items() if start<t<=end})},
+        {"HELD":"SPY"}, own_max_age=(age-1)*M, sibling_max_age=peer_age*M)
     counts=Counter()
     entries=[]
     for i,last in enumerate(targets):
@@ -85,8 +63,8 @@ def events(held,peer,start,end,age=3,max_follow=10,peer_age=1,benchmark="open"):
         if next_t is not None and next_t <= at:
             continue
         counts["timers"]+=1
-        mark=estimate(last,at,held,peer,ref,peer_age)
-        if mark is None:
+        mark=resolver.resolve("HELD",at,start)
+        if mark.method is not Source.SIBLING:
             counts["missing_peer"]+=1
             continue
         if next_t is None or next_t-at>max_follow*M:
@@ -96,9 +74,10 @@ def events(held,peer,start,end,age=3,max_follow=10,peer_age=1,benchmark="open"):
         # or after the decision. Its open is the first trade reported in it.
         got=held[next_t].opening if benchmark=="open" else held[next_t].close
         err=lambda price:abs(price/got-1)*10000
+        carry, linked = held[last].close, mark.price
         entries.append(dict(night=start.date().isoformat(),time=at.isoformat(timespec="minutes"),
-                            age=age, follow=int((next_t-at)/M), carry_bp=err(mark.carry),
-                            proxy_bp=err(mark.linked), delta_bp=err(mark.carry)-err(mark.linked)))
+                            age=age, follow=int((next_t-at)/M), carry_bp=err(carry),
+                            proxy_bp=err(linked), delta_bp=err(carry)-err(linked)))
     assert counts["timers"]==len(entries)+counts["missing_peer"]+counts["no_nearby_target"]
     return entries,counts
 
